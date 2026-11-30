@@ -644,7 +644,10 @@
       if (!raw) return initialState();
       var s = JSON.parse(raw);
       if (!s || !Array.isArray(s.pages) || !s.pages.length) return initialState();
-      return normalize(s);
+      var out = normalize(s);
+      /* 载入时把墓碑里删过的任务清理掉后，顺手写回本机，避免旧数据残留在存储里 */
+      if (delPurgedDirty) { delPurgedDirty = 0; safeSet(activeKey, JSON.stringify(out)); }
+      return out;
     } catch (e) {
       return initialState();
     }
@@ -778,6 +781,9 @@
     normalizeCoach(s);
     /* V13：年度目标 / 周计划 / 每日打卡 数据模型 */
     v13Normalize(s);
+    /* 每日任务删除的墓碑清理：云端拉取 / 旧备份导入 / 模板迁移补齐之后，
+       把用户删过的任务再清一遍，保证删掉的任务不会复活 */
+    v13PurgeDeletedTasks(s);
     s.pages = orderBuiltinPages(s.pages);
     /* 侧栏已不再展示自定义页：当前页若指向隐藏页，回退到系统页首页 */
     var visible = s.pages.filter(function (p) { return p.builtin; });
@@ -10054,6 +10060,153 @@
     save();
   }
 
+  /* =========================================================
+     删除「今日任务」里的一条
+     ---------------------------------------------------------
+     三个来源各有独立存储：周任务 / 每日页待办·日程 / 今日三件事。
+     删除必须写回对应来源（真删，不是隐藏），否则刷新或切页就会回来。
+     「今日任务」按文字去重展示，所以当天同名的重复条目会一并清掉，
+     否则删掉一条同名副本后另一条顶上来，看起来像「删了又复活」。
+     删过的 id 记进本机墓碑表（lifeos.delTasks::<数据键>），
+     云端覆盖、旧备份导入、模板/迁移回填时在 normalize 里再清一遍，
+     保证删除结果不会被任何自动逻辑补回来。
+     ========================================================= */
+  var DEL_TASK_PREFIX = 'lifeos.delTasks::';
+  var delPurgedDirty = 0;   /* 本次载入因墓碑清理掉的条目数，用于决定是否写回存储 */
+  function delTaskStoreKey() {
+    var k = (typeof activeKey === 'string' && activeKey) ? activeKey : 'anon';
+    return DEL_TASK_PREFIX + k;
+  }
+  function delTaskLoad() {
+    var out = {};
+    try {
+      var o = JSON.parse(safeGet(delTaskStoreKey()) || '{}');
+      if (!isPlainObj(o)) return out;
+      Object.keys(o).forEach(function (d) {
+        if (!isDateStr(d) || !Array.isArray(o[d])) return;
+        out[d] = o[d].filter(function (x) { return typeof x === 'string' && x.length > 2; });
+      });
+    } catch (e) { }
+    return out;
+  }
+  function delTaskStore(dayKey, tokens) {
+    if (!isDateStr(dayKey) || !tokens || !tokens.length) return;
+    var map = delTaskLoad();
+    var list = map[dayKey] || (map[dayKey] = []);
+    tokens.forEach(function (t) { if (list.indexOf(t) < 0 && list.length < 300) list.push(t); });
+    /* 只保留最近 120 天，避免墓碑无限增长 */
+    var keys = Object.keys(map).sort();
+    while (keys.length > 120) delete map[keys.shift()];
+    safeSet(delTaskStoreKey(), JSON.stringify(map));
+  }
+  /* 把墓碑里记录的条目从当前数据里清掉（normalize 末尾调用，覆盖所有载入路径） */
+  function v13PurgeDeletedTasks(s) {
+    if (!s || !Array.isArray(s.pages)) return;
+    var map = delTaskLoad();
+    var days = Object.keys(map);
+    if (!days.length) return;
+    var deadW = {}, deadM = {}, deadT = {};
+    days.forEach(function (d) {
+      map[d].forEach(function (tok) {
+        var kind = tok.slice(0, 2), id = tok.slice(2);
+        if (!id) return;
+        if (kind === 'w:') deadW[id] = 1;
+        else if (kind === 'm:') deadM[id] = 1;
+        else if (kind === 't:') deadT[id] = 1;
+      });
+    });
+    var removed = 0;
+    /* ① 周任务 */
+    Object.keys(s.weekPlans || {}).forEach(function (ws) {
+      var w = s.weekPlans[ws];
+      if (!isPlainObj(w)) return;
+      if (Array.isArray(w.tasks)) {
+        var beforeW = w.tasks.length;
+        w.tasks = w.tasks.filter(function (t) { return t && !deadW[t.id]; });
+        removed += beforeW - w.tasks.length;
+      }
+      if (Array.isArray(w.focus)) w.focus = w.focus.filter(function (id) { return !deadW[id]; });
+    });
+    /* ② 每日页的待办 / 日程模块 */
+    s.pages.forEach(function (pg) {
+      if (!pg || pg.builtin !== 'daily') return;
+      (pg.modules || []).forEach(function (m) {
+        if (!m || (m.type !== 'todo' && m.type !== 'timeline')) return;
+        if (!m.data || !Array.isArray(m.data.items)) return;
+        var beforeM = m.data.items.length;
+        m.data.items = m.data.items.filter(function (it) {
+          return it && !deadM[taskRef(pg.id, m.id, it.id)];
+        });
+        removed += beforeM - m.data.items.length;
+      });
+    });
+    /* ③ 今日三件事 */
+    Object.keys(s.mits || {}).forEach(function (k) {
+      if (!Array.isArray(s.mits[k])) return;
+      var beforeT = s.mits[k].length;
+      s.mits[k] = s.mits[k].filter(function (x) { return x && !deadT[x.id]; });
+      removed += beforeT - s.mits[k].length;
+    });
+    /* ④ 月度计划里指向已删条目的悬空引用 */
+    Object.keys(s.plan || {}).forEach(function (k) {
+      if (!Array.isArray(s.plan[k])) return;
+      s.plan[k] = s.plan[k].filter(function (ref) { return typeof ref === 'string' && !deadM[ref]; });
+    });
+    if (removed) delPurgedDirty += removed;
+  }
+
+  /* 真正执行删除：返回被删掉的条目数 */
+  function v13DeleteDayTask(row, key) {
+    if (!row) return 0;
+    var needle = dayTextKey(row.text);
+    var gone = 0, tokens = [];
+    /* ① 周任务 */
+    var w = v13Week(weekStartISO(key), false);
+    if (w && Array.isArray(w.tasks)) {
+      w.tasks = w.tasks.filter(function (t) {
+        if (!t || t.date !== key) return true;
+        if (dayTextKey(t.title) !== needle) return true;
+        tokens.push('w:' + t.id); gone++; return false;
+      });
+      if (Array.isArray(w.focus)) {
+        w.focus = w.focus.filter(function (id) { return tokens.indexOf('w:' + id) < 0; });
+      }
+    }
+    /* ② 每日页的待办 / 日程 */
+    var pg = dailyPage();
+    if (pg) {
+      (pg.modules || []).forEach(function (m) {
+        if (!m || (m.type !== 'todo' && m.type !== 'timeline')) return;
+        if (!m.data || !Array.isArray(m.data.items)) return;
+        m.data.items = m.data.items.filter(function (it) {
+          if (!it || it.date !== key) return true;
+          if (dayTextKey(it.text) !== needle) return true;
+          tokens.push('m:' + taskRef(pg.id, m.id, it.id)); gone++; return false;
+        });
+      });
+    }
+    /* ③ 今日三件事 */
+    var ms = mitsOf(key);
+    for (var i = ms.length - 1; i >= 0; i--) {
+      if (dayTextKey(ms[i] && ms[i].text) !== needle) continue;
+      tokens.push('t:' + ms[i].id); gone++;
+      ms.splice(i, 1);
+    }
+    /* 月度计划里指向这条的引用一起清掉 */
+    Object.keys(state.plan || {}).forEach(function (k) {
+      if (!Array.isArray(state.plan[k])) return;
+      state.plan[k] = state.plan[k].filter(function (ref) { return tokens.indexOf('m:' + ref) < 0; });
+    });
+    /* 「从别的日子顺延过来」里同名的记录也一起清掉 */
+    var dm = v13DayMeta(key);
+    if (Array.isArray(dm.defers)) {
+      dm.defers = dm.defers.filter(function (x) { return dayTextKey(x && x.title) !== needle; });
+    }
+    delTaskStore(key, tokens);
+    save();
+    return gone;
+  }
+
   function v13CheckinStreak() {
     var n = 0, d = today();
     var dm = state.dayMeta || {};
@@ -11247,6 +11400,8 @@
           (t.src === 'week' && t.task.postponed.length ? '<span class="late">已顺延 ' + t.task.postponed.length + ' 次</span>' : '') +
           '</span></div>' +
           (t.done ? '' : '<button class="d-defer" type="button" data-defer="' + (t.src === 'week' ? 'w:' : (t.src === 'mod' ? 'm:' : 't:')) + esc(t.id) + '">顺延到明天</button>') +
+          '<button class="d-del" type="button" data-ddel="' + (t.src === 'week' ? 'w:' : (t.src === 'mod' ? 'm:' : 't:')) + esc(t.id) +
+          '" title="删除这条任务" aria-label="删除任务：' + esc(t.text) + '">' + icon('x') + '</button>' +
           '</div>';
       }).join('');
 
@@ -11360,6 +11515,20 @@
           v13DeferTask(row, key);
           renderPage();
           toast('已顺延到明天，并留下记录');
+        });
+      });
+      $$('[data-ddel]', sec).forEach(function (b) {
+        b.addEventListener('click', function (e) {
+          e.preventDefault();
+          e.stopPropagation();
+          var row = findRow(b.dataset.ddel);
+          if (!row) { renderPage(); return; }
+          var label = String(row.text || '').replace(/\s+/g, ' ').trim();
+          var n = v13DeleteDayTask(row, key);
+          renderPage();
+          toast(n
+            ? '已删除「' + (label.length > 14 ? label.slice(0, 14) + '…' : label) + '」'
+            : '这条任务已经不在了');
         });
       });
       $$('[data-habit]', sec).forEach(function (b) {
