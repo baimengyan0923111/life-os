@@ -2032,6 +2032,12 @@ body.is-dragging { cursor: grabbing; }
 .sb-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: var(--s-3); }
 .sb-actions > * { flex: 0 0 auto; }
 .sb-tip { margin-top: 2px; }
+/* PWA 安装入口：与上方「云端账号 / 备份通道」分区 */
+.install-sec {
+  margin-top: var(--s-4);
+  padding-top: var(--s-4);
+  border-top: 1px solid var(--line);
+}
 .cloud-danger { color: var(--danger); }
 .sb-backup { margin-top: var(--s-5); border-top: 1px dashed var(--line); padding-top: var(--s-4); }
 .sb-backup > summary {
@@ -3821,6 +3827,24 @@ html[data-theme="dark"] .w-day-kpi { background: color-mix(in srgb, var(--card) 
   font-size: var(--t-11); border-radius: var(--r-xs); padding: 3px 7px; cursor: pointer; font-family: inherit; flex: none;
 }
 .d-defer:hover { color: var(--accent); border-color: var(--accent-line); background: var(--accent-soft); }
+/* 每日任务行的删除按钮：默认淡显，悬停/聚焦变红，触屏设备常显 */
+.d-del {
+  flex: none; width: 24px; height: 24px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid transparent; border-radius: var(--r-xs);
+  background: transparent; color: var(--faint); cursor: pointer;
+  font-family: inherit; opacity: .55;
+  transition: opacity var(--dur-1) var(--ease), color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease), background var(--dur-1) var(--ease);
+}
+.d-del svg { width: 12px; height: 12px; }
+.d-task:hover .d-del, .d-del:focus-visible { opacity: 1; }
+.d-del:hover {
+  color: var(--danger); border-color: var(--danger);
+  background: var(--danger-soft); opacity: 1;
+}
+@media (hover: none), (max-width: 720px) {
+  .d-del { opacity: .8; width: 26px; height: 26px; }
+}
 .d-add { display: flex; gap: 6px; margin-top: var(--s-3); }
 .d-add .field { flex: 1; font-size: var(--t-12); }
 .d-defer-log { margin-top: var(--s-3); font-size: var(--t-11); color: var(--faint); display: flex; flex-wrap: wrap; gap: 4px 8px; }
