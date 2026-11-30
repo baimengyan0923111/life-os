@@ -881,7 +881,15 @@
     switch (m.type) {
       case 'todo':
         d.items = objArr(d.items).map(function (it) {
-          return { id: it.id || uid('t'), text: str(it.text), done: !!it.done, ref: it.ref };
+          it = objMap(it);
+          var o = { id: it.id || uid('t'), text: str(it.text), done: !!it.done, ref: it.ref };
+          /* 归属日期等字段必须原样保留：以前这里被洗掉，刷新后 migrateDailyTasks 会把它们
+             重新填成「今天」，旧任务就不断涌进今日任务，表现为任务重复出现、被自动添加 */
+          if (isDateStr(it.date)) o.date = it.date;
+          if (Array.isArray(it.postponed)) o.postponed = it.postponed.filter(isPlainObj).slice(-20);
+          if (isDateStr(it.postponedFrom)) o.postponedFrom = it.postponedFrom;
+          if (typeof it.goalId === 'string' && it.goalId) o.goalId = it.goalId;
+          return o;
         }).filter(function (it) { return it.text; });
         break;
       case 'habit':
@@ -904,10 +912,23 @@
       case 'timeline':
         d.date = isDateStr(d.date) ? d.date : today();
         d.items = objArr(d.items).map(function (it) {
-          return {
+          it = objMap(it);
+          var o = {
             id: it.id || uid('tl'), text: str(it.text), start: str(it.start), end: str(it.end),
             done: !!it.done, ref: it.ref
           };
+          /* 同上：日期、时间标记、顺延记录、目标归属、引用关系都不能在清洗时丢掉，
+             否则每一次载入都会把历史条目重算成今天，并丢掉「引用某天」的链 */
+          if (isDateStr(it.date)) o.date = it.date;
+          if (isTimeStr(it.time)) o.time = it.time;
+          if (typeof it.tag === 'string' && it.tag) o.tag = it.tag;
+          if (Array.isArray(it.postponed)) o.postponed = it.postponed.filter(isPlainObj).slice(-20);
+          if (isDateStr(it.postponedFrom)) o.postponedFrom = it.postponedFrom;
+          if (typeof it.goalId === 'string' && it.goalId) o.goalId = it.goalId;
+          if (isPlainObj(it.src) && it.src.ref && isDateStr(it.src.date)) {
+            o.src = { ref: String(it.src.ref), date: it.src.date, fp: String(it.src.fp || '') };
+          }
+          return o;
         }).filter(function (it) { return it.text; });
         break;
       case 'metric':
@@ -1843,6 +1864,20 @@
           }
         }
       });
+      /* 历史重复写入兜底：同一天、同一文字（时间轴再比对开始时间）只留一条，
+         完成状态取并集，避免「今日任务」「日程」里同一件事出现多次 */
+      if (items.length > 1) {
+        var seenIt = {}, keep = [];
+        items.forEach(function (it) {
+          var kk = dayTextKey(it.text) + '|' + (it.date || '');
+          if (m.type === 'timeline') kk += '|' + tlStart(it);
+          var prev = seenIt[kk];
+          if (!prev) { seenIt[kk] = it; keep.push(it); return; }
+          if (it.done && !prev.done) prev.done = true;
+          dailyMigrated = true;
+        });
+        items = keep;
+      }
       m.data.items = items;
       if (m.type === 'timeline') m.data.date = modDate;
     });
@@ -3584,6 +3619,13 @@
       function add() {
         var v = (input.value || '').trim();
         if (!v) { input.focus(); return; }
+        /* 同一天里同一文字已经存在就不再追加，防止同一件事被反复添加 */
+        var dayKey = dailyView || '';
+        var needle = dayTextKey(v);
+        var dup = d.items.some(function (x) {
+          return x && dayTextKey(x.text) === needle && (x.date || dayKey) === dayKey;
+        });
+        if (dup) { input.value = ''; toast('这一天已经有这条了'); refreshCard(m); return; }
         var item = { id: uid('t'), text: v, done: false };
         /* 在每日日程页新增的待办，归属当前查看的那一天，月度计划才能按日期聚合 */
         if (dailyView) item.date = dailyView;
@@ -3682,6 +3724,12 @@
         var s = isTimeStr(sIn.value) ? sIn.value : '09:00';
         var e = isTimeStr(eIn.value) ? eIn.value : fromMin(toMin(s) + tlDefMin());
         if (e === s) { toast('结束时间和开始时间一样，先改成更晚（或跨零点更早）的时间'); eIn.focus(); return; }
+        /* 同一天同一开始时间、同一文字已经存在就不再追加，避免日程里同一件排两次 */
+        var needle = dayTextKey(text);
+        var dup = d.items.some(function (x) {
+          return x && dayTextKey(x.text) === needle && (x.date || day) === day && tlStart(x) === s;
+        });
+        if (dup) { toast('这一天已经有同样的安排了'); tIn.value = ''; return; }
         d.items.push({ id: uid('e'), start: s, end: e, time: s, text: text, tag: '', date: day, done: false });
         save();
         refreshCard(m);
@@ -7002,7 +7050,8 @@
         '<details class="sb-backup">' +
         '<summary>备份通道 · GitHub Gist（可选，独立于云端账号）</summary>' +
         '<div class="sb-backup-body">' + html + '</div>' +
-        '</details>';
+        '</details>' +
+        installSecHtml();
     }
     if (overlay) overlay.classList.add('cloud-open');
     openDialog(html, cloudMount);
@@ -7032,6 +7081,10 @@
       cloudAction(b.getAttribute('data-cloud'));
     });
     sbMount(sheet);
+    /* 安装到手机主屏幕：绑定按钮并刷新显隐状态 */
+    var installBtn = $('#btn-install-app', sheet);
+    if (installBtn) installBtn.addEventListener('click', pwaInstall);
+    pwaPaint();
   }
 
   function cloudAction(name) {
@@ -8168,6 +8221,14 @@
           done: !!x.done
         };
       });
+      /* 同一天里同一件事只留一条（历史重复写入兜底） */
+      var seenM = {}, keepM = [];
+      s.mits[k].forEach(function (x) {
+        var km = dayTextKey(x.text), prevM = km ? seenM[km] : null;
+        if (!km || !prevM) { if (km) seenM[km] = x; keepM.push(x); return; }
+        if (x.done && !prevM.done) prevM.done = true;
+      });
+      s.mits[k] = keepM;
     });
 
     /* 心情与精力：{ 'YYYY-MM-DD': { mood:1-5, energy:1-5, note } } */
@@ -8361,6 +8422,12 @@
       var list = mitsOf(key);
       while (list.length && !String(list[list.length - 1].text || '').trim()) list.pop();
       if (list.length >= 3) { toast('最多 3 件，先完成或删掉一件'); return; }
+      var needle = dayTextKey(val);
+      if (list.some(function (x) { return dayTextKey(x.text) === needle; })) {
+        toast('今天已经有这一件了');
+        inp.value = '';
+        return;
+      }
       var first = list.length === 0;
       list.push({ id: uid('mit'), text: val, done: false });
       save();
@@ -8410,9 +8477,25 @@
         var list = overdueList();
         if (!list.length) return;
         var t = today();
-        list.forEach(function (o) { o.item.date = t; });
+        var todayText = {};
+        v13DayTasks(t).forEach(function (r) { todayText[dayTextKey(r.text)] = 1; });
+        var moved = 0, merged = 0;
+        list.forEach(function (o) {
+          var k = dayTextKey(o.item.text);
+          if (k && todayText[k]) {
+            /* 今天已经有同一件事：合并掉逾期那条，不再往今天复制第二份 */
+            o.module.data.items = o.module.data.items.filter(function (x) { return !x || x.id !== o.item.id; });
+            merged++;
+            return;
+          }
+          o.item.date = t;
+          if (k) todayText[k] = 1;
+          moved++;
+        });
         save();
-        toast('已把 ' + list.length + ' 项逾期顺延到今天');
+        toast(merged
+          ? ('顺延 ' + moved + ' 项到今天，另有 ' + merged + ' 项今天已有，已合并')
+          : ('已把 ' + moved + ' 项逾期顺延到今天'));
         renderPage();
       });
     }
@@ -9727,6 +9810,15 @@
       if (!isDateStr(k) || !w || typeof w !== 'object' || Array.isArray(w)) { delete s.weekPlans[k]; return; }
       w.theme = v13Str(w.theme, 120);
       w.tasks = (Array.isArray(w.tasks) ? w.tasks : []).filter(Boolean).map(v13NormTask);
+      /* 同一天里同一标题的周任务只留一条（历史重复写入兜底），完成状态取并集 */
+      var seenT = {}, keepT = [];
+      w.tasks.forEach(function (t) {
+        var kt = dayTextKey(t.title) + '|' + (t.date || '');
+        var prevT = seenT[kt];
+        if (!prevT) { seenT[kt] = t; keepT.push(t); return; }
+        if (t.done && !prevT.done) { prevT.done = true; prevT.doneAt = prevT.doneAt || t.doneAt; }
+      });
+      w.tasks = keepT;
       var ids = {};
       w.tasks.forEach(function (t) { ids[t.id] = 1; });
       w.focus = (Array.isArray(w.focus) ? w.focus : []).filter(function (x) {
@@ -9856,6 +9948,26 @@
     return out;
   }
 
+  /* 任务文字归一化：用于判断「是不是同一件事」（去空白差异、忽略大小写） */
+  function dayTextKey(t) {
+    return String(t == null ? '' : t).replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  /* 「今日任务」里同一件事只留一条（只影响展示，不改动任何数据） */
+  function dayTaskDedupe(list) {
+    var seen = {}, out = [];
+    (list || []).forEach(function (r) {
+      if (!r) return;
+      var k = dayTextKey(r.text);
+      if (!k) { out.push(r); return; }
+      var hit = seen[k];
+      if (!hit) { seen[k] = r; out.push(r); return; }
+      /* 重复项里只要有一条勾了完成，就按已完成显示，勾选动作仍写回它自己的那条数据 */
+      if (r.done && !hit.done) hit.done = true;
+    });
+    return out;
+  }
+
   /* 一天里所有要做的事：本周任务 + 每日页模块任务 + 今日三件事 */
   function v13DayTasks(key) {
     var out = [];
@@ -9882,7 +9994,9 @@
     mitsOf(key).forEach(function (it) {
       out.push({ src: 'mit', id: it.id, text: it.text, done: !!it.done, item: it });
     });
-    return out;
+    /* 三个来源（周任务 / 每日页日程·待办 / 今日三件事）可能写到同一件事，
+       历史数据里也可能已经存了重复条目，这里统一按文字去重，保证只出现一次 */
+    return dayTaskDedupe(out);
   }
 
   function v13ToggleTask(row) {
@@ -9899,23 +10013,44 @@
 
   function v13DeferTask(row, key) {
     var to = shiftISO(key, 1);
+    /* 明天已经有一模一样的事时不再复制一条，直接把今天这条合并掉 */
+    var needle = dayTextKey(row.text);
+    function existsTomorrow() {
+      return v13DayTasks(to).some(function (r) {
+        if (r.src === row.src && r.id === row.id) return false;
+        return dayTextKey(r.text) === needle;
+      });
+    }
+    var hadSame = existsTomorrow();
     if (row.src === 'week') {
-      row.task.date = to;
-      row.task.status = 'delay';
-      row.task.postponed.push({ from: key, to: to });
+      if (hadSame) {
+        var w = v13Week(weekStartISO(key), false);
+        if (w && Array.isArray(w.tasks)) {
+          w.tasks = w.tasks.filter(function (x) { return x && x.id !== row.task.id; });
+        }
+      } else {
+        row.task.date = to;
+        row.task.status = 'delay';
+        row.task.postponed.push({ from: key, to: to });
+      }
     } else if (row.src === 'mod') {
-      row.item.date = to;
-      if (row.item.postponed && Array.isArray(row.item.postponed)) row.item.postponed.push({ from: key, to: to });
-      else row.item.postponedFrom = key;
+      if (hadSame) {
+        row.module.data.items = row.module.data.items.filter(function (x) { return !x || x.id !== row.item.id; });
+      } else {
+        row.item.date = to;
+        if (row.item.postponed && Array.isArray(row.item.postponed)) row.item.postponed.push({ from: key, to: to });
+        else row.item.postponedFrom = key;
+      }
     } else if (row.src === 'mit') {
       var src = mitsOf(key);
       var idx = -1;
       src.forEach(function (x, i) { if (x.id === row.item.id) idx = i; });
       if (idx >= 0) src.splice(idx, 1);
       var dst = mitsOf(to);
-      if (dst.length < 3) dst.push({ id: row.item.id, text: row.item.text, done: false });
+      var dupMit = dst.some(function (x) { return dayTextKey(x.text) === needle; });
+      if (!dupMit && dst.length < 3) dst.push({ id: row.item.id, text: row.item.text, done: false });
     }
-    v13DayMeta(to).defers.push({ title: row.text, from: key });
+    if (!hadSame) v13DayMeta(to).defers.push({ title: row.text, from: key });
     save();
   }
 
@@ -11273,6 +11408,15 @@
         var inp = $('[data-dnew]', sec);
         var v = (inp.value || '').trim();
         if (!v) { inp.focus(); return; }
+        /* 同一件事已经在今天了就不再写第二条（防重复点击、防刷新后重复添加） */
+        var needle = dayTextKey(v);
+        var dup = v13DayTasks(key).filter(function (r) { return dayTextKey(r.text) === needle; }).length;
+        if (dup) {
+          inp.value = '';
+          toast('今天已经有这条任务了，没有重复添加');
+          renderPage();
+          return;
+        }
         var w = v13Week(weekStartISO(key), true);
         w.tasks.push(v13NormTask({ title: v, date: key, adhoc: true }));
         save(); renderPage();
@@ -11346,9 +11490,134 @@
   }
 
   /* ---------------------------------------------------------
+     PWA：安装到手机主屏幕（安卓 Chrome「安装应用」→ 桌面 App）
+     - beforeinstallprompt 事件只在满足条件（HTTPS / manifest / SW 就绪）时触发；
+       捕获后存起来，由设置面板里的按钮调用 prompt()
+     - 已安装（display-mode: standalone 或 appinstalled）→ 安装入口隐藏
+     - 事件不可用（桌面浏览器、iOS Safari 等）→ 按钮隐藏，iOS 给「分享 → 添加到主屏幕」提示
+     - 本模块只控制一个按钮的显隐与提示文案，不触碰任何数据与业务逻辑
+     --------------------------------------------------------- */
+  var pwaPrompt = null;      /* 缓存的 beforeinstallprompt 事件 */
+  var pwaInstalled = false;  /* 是否已安装 / 以独立窗口运行 */
+
+  function pwaIsStandalone() {
+    try {
+      var modes = ['(display-mode: standalone)', '(display-mode: fullscreen)', '(display-mode: minimal-ui)'];
+      for (var i = 0; i < modes.length; i++) {
+        if (window.matchMedia && window.matchMedia(modes[i]).matches) return true;
+      }
+    } catch (e) { /* matchMedia 不可用时忽略 */ }
+    return !!navigator.standalone; /* iOS Safari 主屏启动标记 */
+  }
+
+  function pwaIsIOS() {
+    var ua = navigator.userAgent || '';
+    if (/iPad|iPhone|iPod/.test(ua)) return true;
+    /* iPadOS 13+ 默认使用桌面版 UA：用触摸点数区分 Mac 与 iPad */
+    return navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1;
+  }
+
+  function installSecHtml() {
+    return '<div class="sb-sec install-sec" id="install-sec">' +
+      '<h3 class="cloud-h3">安装 App<span class="cloud-tag">PWA</span></h3>' +
+      '<p class="sub">装到手机主屏幕后，点图标全屏打开、没有浏览器地址栏，断网也能继续用。' +
+      '数据仍存在这台设备上，与网页版是同一份。</p>' +
+      '<div class="sb-actions">' +
+      '<button class="solid-btn" type="button" id="btn-install-app" hidden>安装到手机主屏幕</button>' +
+      '</div>' +
+      '<p class="sub" id="install-hint" hidden></p>' +
+      '</div>';
+  }
+
+  /* 根据「是否已安装 / 能否安装」刷新安装区显隐 */
+  function pwaPaint() {
+    var sec = $('#install-sec');
+    if (!sec) return;
+    var installed = pwaInstalled || pwaIsStandalone();
+    sec.hidden = !!installed;   /* 已安装：整块隐藏，避免重复提示 */
+    if (installed) return;
+    var btn = $('#btn-install-app', sec);
+    var hint = $('#install-hint', sec);
+    var canInstall = !!pwaPrompt;
+    if (btn) btn.hidden = !canInstall;
+    if (!hint) return;
+    if (canInstall) {
+      hint.hidden = true;
+      hint.textContent = '';
+    } else if (pwaIsIOS()) {
+      hint.hidden = false;
+      hint.textContent = 'iPhone / iPad：点 Safari 底部的「分享」，再选「添加到主屏幕」。';
+    } else {
+      hint.hidden = false;
+      hint.textContent = '当前浏览器没有提供安装入口。用安卓 Chrome 打开本页，或在浏览器菜单里选「安装应用 / 添加到主屏幕」。';
+    }
+  }
+
+  function pwaInstall() {
+    var ev = pwaPrompt;
+    if (!ev) { pwaPaint(); return; }
+    pwaPrompt = null; /* 事件只能用一次 */
+    var choice = null;
+    try {
+      ev.prompt();
+      choice = ev.userChoice;
+    } catch (e) {
+      pwaPaint();
+      return;
+    }
+    if (choice && typeof choice.then === 'function') {
+      choice.then(function (res) {
+        if (res && res.outcome === 'accepted') pwaInstalled = true;
+        pwaPaint();
+        if (res && res.outcome === 'accepted') toast('已加入主屏幕，可以点图标直接打开');
+      }).catch(function () { pwaPaint(); });
+    } else {
+      pwaPaint();
+    }
+  }
+
+  function pwaInit() {
+    if (pwaIsStandalone()) pwaInstalled = true;
+    window.addEventListener('beforeinstallprompt', function (e) {
+      if (e && e.preventDefault) e.preventDefault();
+      pwaPrompt = e;
+      pwaPaint();
+    });
+    window.addEventListener('appinstalled', function () {
+      pwaInstalled = true;
+      pwaPrompt = null;
+      pwaPaint();
+    });
+    try {
+      var mq = window.matchMedia && window.matchMedia('(display-mode: standalone)');
+      if (mq && mq.addEventListener) {
+        mq.addEventListener('change', function (e) { if (e.matches) pwaInstalled = true; pwaPaint(); });
+      }
+    } catch (e) { /* 忽略 */ }
+    pwaPaint();
+  }
+
+  /* 快捷方式深链：?to=monthplan / ?to=daily（来自 manifest 的 shortcuts）
+     只切换当前页，不改任何数据；处理完清掉地址栏参数，避免下次刷新又被带回该页 */
+  function applyDeepLink() {
+    var to = '';
+    try {
+      to = String((new URLSearchParams(location.search || '')).get('to') || '');
+    } catch (e) {
+      return;
+    }
+    if (!to) return;
+    var page = (state.pages || []).filter(function (p) { return p && p.id === to; })[0];
+    if (!page) return;
+    try { history.replaceState(null, '', location.pathname + location.hash); } catch (e) { /* 忽略 */ }
+    if (state.current !== to) ovGo(to);
+  }
+
+  /* ---------------------------------------------------------
      启动
      --------------------------------------------------------- */
   function boot() {
+    pwaInit();
     bindGlobal();
     bindNavFold();
     bindAuth();
@@ -11371,6 +11640,8 @@
       if (email) safeDel(SESSION_KEY);
       showAuth();
     }
+    /* 快捷方式深链（?to=monthplan / ?to=daily）：登录态下才切页 */
+    if (email) applyDeepLink();
     document.body.classList.add('ready');
   }
 
